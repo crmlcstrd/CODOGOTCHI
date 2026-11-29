@@ -48,6 +48,7 @@ interface MeResponse {
   user: { user_name: string; buddy_name: string; cf_handle: string; gh_handle: string; timezone: string };
   metrics: ServerMetrics;
   owned: number[];
+  dbReady?: { celebrateSeq: boolean; petSeq: boolean };
 }
 
 const idOf = (cosmeticId: number): string | null =>
@@ -108,6 +109,9 @@ export function useBuddyStore() {
   const runAnalytics = useServerFn(syncExternalProfile);
   const inflight = useRef<string | null>(null);
   const sessionRef = useRef(0); // bumped on logout/login so late responses from an old session are dropped
+  const [celebrateTick, setCelebrateTick] = useState(0);
+  const lastSeenRef = useRef<{ seq: number; solves: number; pushes: number; level: number } | null>(null);
+  const dbWarnedRef = useRef(false);
 
   const mergeAnalytics = useCallback((codeforces: SyncedProfileData["codeforces"], github: SyncedProfileData["github"], syncedAt: string) => {
     setState((prev) => {
@@ -140,7 +144,24 @@ export function useBuddyStore() {
     if (!getToken()) return null;
     const session = sessionRef.current;
     const me = await api<MeResponse>("/api/me");
-    if (session !== sessionRef.current) return null; // logged out (or switched account) while loading
+    if (session !== sessionRef.current) return null;
+
+    // Detect new solves / pushes / level-ups so the website celebrates live (no Sync needed).
+    const m = me.metrics;
+    const cur = { seq: m.celebrateSeq ?? 0, solves: m.newSolvesCount ?? 0, pushes: m.newGithubPushesCount ?? 0, level: m.level ?? 0 };
+    const prev = lastSeenRef.current;
+    lastSeenRef.current = cur;
+    if (prev) {
+      if (cur.solves > prev.solves) { setCelebrateTick(t => t + 1); toast.success("Codeforces solve detected — your buddy is celebrating!"); }
+      else if (cur.pushes > prev.pushes) { setCelebrateTick(t => t + 1); toast.success("GitHub push detected — +15 codocoins!"); }
+      else if (cur.seq > prev.seq) { setCelebrateTick(t => t + 1); }
+      if (cur.level > prev.level) toast.success(`Level up! Now level ${cur.level}.`);
+    }
+    if (me.dbReady && (!me.dbReady.celebrateSeq || !me.dbReady.petSeq) && !dbWarnedRef.current) {
+      dbWarnedRef.current = true;
+      toast.error("Supabase is missing pet_seq/celebrate_seq. Run backend/migrations/001_pet_seq.sql in the SQL editor, then reload.", { duration: 15000 });
+    }
+
     setState((prev) => ({
       ...prev,
       onboarded: true,
@@ -184,6 +205,16 @@ export function useBuddyStore() {
     if (hasAnalytics && !analyticsStale) return;
     void loadAnalytics(state.codeforcesHandle, state.githubHandle);
   }, [ready, state.codeforcesHandle, state.githubHandle, hasAnalytics, analyticsStale, loadAnalytics]);
+
+    // Live updates: re-fetch metrics every 5 s while the tab is visible, and on focus.
+  useEffect(() => {
+    if (!ready || !deviceToken) return;
+    const tick = () => { if (document.visibilityState === "visible") refresh().catch(() => {}); };
+    const id = window.setInterval(tick, 5000);
+    const onFocus = () => refresh().catch(() => {});
+    window.addEventListener("focus", onFocus);
+    return () => { window.clearInterval(id); window.removeEventListener("focus", onFocus); };
+  }, [ready, deviceToken, refresh]);
 
   const completeOnboarding = useCallback(async (payload: {
     userName: string; buddyName: string; codeforcesHandle: string; githubHandle: string;
@@ -326,6 +357,6 @@ export function useBuddyStore() {
   return {
     ready, state, earnedCoins, coinBalance, level, health, mood, deviceToken,
     completeOnboarding, updateProfileSettings, setProfileData, buyAccessory, toggleEquip,
-    syncNow, linkDevice, login, logout, refresh, petBuddy, celebrateBuddy,
+    syncNow, linkDevice, login, logout, refresh, petBuddy, celebrateBuddy, celebrateTick,
   };
 }

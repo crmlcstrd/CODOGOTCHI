@@ -48,7 +48,8 @@ function ShopPage() {
     deviceToken,
     login,
     logout,
-    petBuddy, celebrateBuddy
+    petBuddy, celebrateBuddy,
+    celebrateTick: autoCelebrateTick,
   } = useBuddyStore();
 
   const [slotFilter, setSlotFilter] = useState<"all" | AccessorySlot>("all");
@@ -128,7 +129,7 @@ function ShopPage() {
             health={health}
             eyesAccessoryId={activeEyesId}
             mouthAccessoryId={activeMouthId}
-            celebrateTick={celebrateTick}
+            celebrateTick={celebrateTick + autoCelebrateTick}
             onPet={petBuddy}
             onCelebrate={celebrateBuddy}
           />

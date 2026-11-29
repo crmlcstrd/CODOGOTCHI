@@ -23,17 +23,16 @@ function difficultyGain(S) { const r = S.filter(s => s.counted && s.rating > 0).
   return Math.max(0, Math.round(Math.max(ra - sa, (pk - sa) * 0.6))); }
 
 let db;
-// Increment celebrate_seq. Prefer the atomic SQL RPC; if it is missing/broken (older DB setup),
-// fall back to a direct read-modify-write so solves/pushes/celebrate STILL animate on the robot.
+// Increment celebrate_seq directly. No RPC dependency: an old/misnamed bump_seq() that
+// "succeeds" but updates nothing used to swallow celebrations silently.
 async function bump(uid, n = 1) {
-  const { error } = await db.rpc("bump_seq", { uid, n });
-  if (!error) return;
-  console.error("bump_seq RPC failed, using fallback:", error.message);
-  const { data: st, error: e2 } = await db.from("buddy_state").select("celebrate_seq").eq("user_id", uid).single();
-  if (e2 || !st) { console.error("bump fallback read failed:", e2?.message); return; }
-  const { error: e3 } = await db.from("buddy_state")
-    .update({ celebrate_seq: Number(st.celebrate_seq ?? 0) + n }).eq("user_id", uid);
-  if (e3) console.error("bump fallback write failed:", e3.message);
+  const { data: st, error } = await db.from("buddy_state").select("celebrate_seq").eq("user_id", uid).single();
+  if (error || !st) { console.error("bump: read failed:", error?.message); return; }
+  if (st.celebrate_seq === undefined) { console.error("bump: celebrate_seq column MISSING — run backend/migrations/001_pet_seq.sql"); return; }
+  const next = Number(st.celebrate_seq ?? 0) + n;
+  const { data: up, error: e2 } = await db.from("buddy_state")
+    .update({ celebrate_seq: next }).eq("user_id", uid).select("celebrate_seq");
+  if (e2 || !up?.length) console.error("bump: write failed:", e2?.message ?? "0 rows (check SUPABASE_SERVICE_KEY is service_role)");
 }
 
 async function metricsFor(u) {
@@ -60,7 +59,7 @@ async function metricsFor(u) {
   const h = localHour(tz), qs = u.quiet_start, qe = u.quiet_end;
   const sleepNow = qs === qe ? false : qs > qe ? (h >= qs || h < qe) : (h >= qs && h < qe);
   return { earned, balance: Math.max(0, earned - st.spent_coins), level, levelProgress, totalXp, mood, health,
-    todaySolves: tS.length, todayPushes: tP, celebrateSeq: Number(st.celebrate_seq), petSeq: Number(st.pet_seq ?? 0),
+    todaySolves: tS.length, todayPushes: tP, celebrateSeq: Number(st.celebrate_seq ?? 0), petSeq: Number(st.pet_seq ?? 0),
     eyes: st.equipped_eyes, mouth: st.equipped_mouth, sleep: sleepNow, st,
     coinsFromCf: s.reduce((a, x) => a + x.coins, 0),
     coinsFromGithub: p.reduce((a, x) => a + x.coins, 0),
@@ -139,16 +138,20 @@ async function tick(env) {
 // Inline sync when the device polls (throttled; ledger dedup makes any overlap harmless)
 const lastReact = new Map();   // per user+kind throttle for website pet/celebrate (best effort, per isolate)
 const lastSync = new Map();
+const lastGh = new Map();
 async function syncUser(u, env) {
   const t = lastSync.get(u.id) || 0;
-  if (Date.now() - t < 25000) return;
+  if (Date.now() - t < 10000) return;
   lastSync.set(u.id, Date.now());
   try {
     if (u.cf_handle && Date.now() >= cfBackoff) {
       const { data: st } = await db.from("buddy_state").select("baseline_done").eq("user_id", u.id).single();
       if (st?.baseline_done) await pollCF(u);   // heavy 1500-backfill stays with cron/pairing
     }
-    if (u.gh_handle) await pollGH(u, env);
+    if (u.gh_handle && Date.now() - (lastGh.get(u.id) || 0) > 60000) {
+      lastGh.set(u.id, Date.now());
+      await pollGH(u, env);
+    }
   } catch (e) { if (e.message === "cf-limit") cfBackoff = Date.now() + 120000; }
 }
 
@@ -214,9 +217,11 @@ export default {
           if (changed) { await db.from("buddy_state").update({ baseline_done: false }).eq("user_id", u.id); ctx.waitUntil(backfillCF({ ...u, ...patch })); }
           return json({ ok: true });
         }
+        ctx.waitUntil(syncUser(u, env)); // website polling also drives ingest (throttled), even if the robot is off
         const m = await metricsFor(u);
         const { data: owned } = await db.from("unlocks").select("accessory_id").eq("user_id", u.id);
-        return json({ user: u, metrics: m, owned: (owned || []).map(o => o.accessory_id) });
+        return json({ user: u, metrics: m, owned: (owned || []).map(o => o.accessory_id),
+          dbReady: { celebrateSeq: m.st.celebrate_seq !== undefined, petSeq: m.st.pet_seq !== undefined } });
       }
       if (pathname === "/api/shop") {
         const u = await auth(); if (!u) return json({ error: "unauthorized" }, 401);
@@ -264,8 +269,10 @@ export default {
         if (kind === "celebrate") { await bump(u.id); return json({ ok: true }); }
         const { data: st, error } = await db.from("buddy_state").select("pet_seq").eq("user_id", u.id).single();
         if (error || !st) return json({ error: "Robot DB needs a one-time update: run backend/migrations/001_pet_seq.sql in the Supabase SQL editor, then pet again." }, 501);
-        await db.from("buddy_state").update({ pet_seq: Number(st.pet_seq) + 1 }).eq("user_id", u.id);
-        return json({ ok: true });
+        const { data: up, error: e2 } = await db.from("buddy_state")
+          .update({ pet_seq: Number(st.pet_seq ?? 0) + 1 }).eq("user_id", u.id).select("pet_seq");
+        if (e2 || !up?.length) return json({ error: "Pet write failed — check the worker's SUPABASE_SERVICE_KEY is the service_role key." }, 500);
+        return json({ ok: true, pet_seq: up[0].pet_seq });
       }
       if (pathname === "/api/dev/grant" && req.method === "POST") {
         if (req.headers.get("x-dev-secret") !== env.DEV_SECRET) return json({ error: "forbidden" }, 403);
