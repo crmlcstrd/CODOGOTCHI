@@ -174,7 +174,7 @@ export function OledModule({
             }`}
           >
             <Hand className="size-3.5" />
-            Touch Pad — Pet Buddy
+            Pet your Codo!
           </button>
           <button
             type="button"
