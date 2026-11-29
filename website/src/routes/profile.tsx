@@ -292,7 +292,10 @@ function ProfilePage() {
                 />
               </div>
             </div>
+          </form>
 
+          {/* Robot settings: its own card, spanning under the identity + settings cards */}
+          <div className="space-y-5 rounded-2xl border border-border bg-card p-6 lg:col-span-2">
             <div className="space-y-2 rounded-xl border border-border/70 bg-background/70 p-4">
               <Label htmlFor="device-token">Robot device token</Label>
               <p className="text-xs text-muted-foreground">
@@ -426,7 +429,7 @@ function ProfilePage() {
                 </span>
               </div>
             )}
-          </form>
+          </div>
         </section>
 
         {/* Codeforces Analytics */}
