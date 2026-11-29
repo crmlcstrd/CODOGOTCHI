@@ -177,7 +177,7 @@ export default {
         const u = await auth(); if (!u) return json({ error: "unauthorized" }, 401);
         ctx.waitUntil(syncUser(u, env)); // ingest in the background (throttled 25 s) so polls answer fast
         const m = await metricsFor(u);
-        const body = JSON.stringify({ v: 1, mood: m.mood, health: m.health, level: m.level, eyes: m.eyes, mouth: m.mouth, celebrate_seq: m.celebrateSeq, pet_seq: m.petSeq, sleep: m.sleep });
+        const body = JSON.stringify({ v: 1, mood: m.mood, health: m.health, level: m.level, eyes: m.eyes, mouth: m.mouth, celebrate_seq: m.celebrateSeq, pet_seq: m.petSeq, sleep: m.sleep, mute: u.sound_muted === true });
         const tag = '"' + sha(body).slice(0, 16) + '"';
         if (req.headers.get("if-none-match") === tag) return new Response(null, { status: 304, headers: { ETag: tag, ...CORS } });
         return new Response(body, { headers: { "content-type": "application/json", ETag: tag, ...CORS } });
@@ -212,8 +212,10 @@ export default {
           for (const k of ["user_name", "buddy_name", "cf_handle", "gh_handle", "timezone"]) if (b[k] != null) patch[k] = String(b[k]).trim();
           if (b.quiet_start != null) patch.quiet_start = b.quiet_start;
           if (b.quiet_end != null) patch.quiet_end = b.quiet_end;
+          if (typeof b.sound_muted === "boolean") patch.sound_muted = b.sound_muted;
           const changed = (patch.cf_handle && patch.cf_handle !== u.cf_handle) || (patch.gh_handle && patch.gh_handle !== u.gh_handle);
-          await db.from("users").update(patch).eq("id", u.id);
+          const { error: upErr } = await db.from("users").update(patch).eq("id", u.id);
+          if (upErr && "sound_muted" in patch) return json({ error: "Robot DB needs a one-time update: run backend/migrations/002_sound_muted.sql in the Supabase SQL editor, then try again." }, 501);
           if (changed) { await db.from("buddy_state").update({ baseline_done: false }).eq("user_id", u.id); ctx.waitUntil(backfillCF({ ...u, ...patch })); }
           return json({ ok: true });
         }

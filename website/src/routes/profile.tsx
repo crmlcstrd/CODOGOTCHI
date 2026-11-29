@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { ExternalLink, GitFork, Loader2, RefreshCw, Star, User } from "lucide-react";
+import { ExternalLink, GitFork, Loader2, Moon, RefreshCw, Star, User, Volume2, VolumeX } from "lucide-react";
 import { toast } from "sonner";
 import { ActivityHeatmap } from "@/components/ActivityHeatmap";
 import { CodeforcesRatingChart, ProblemCategoriesList } from "@/components/CodeforcesCharts";
@@ -9,8 +9,12 @@ import { ShopHeader } from "@/components/ShopHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { useBuddyStore } from "@/lib/buddy-store";
 import { syncExternalProfile } from "@/lib/integrations.functions";
+import { HOURS, formatHour, isQuietNow, isValidTimezone } from "@/lib/quiet-hours";
+import { playPokeChirp } from "@/lib/sound";
 
 export const Route = createFileRoute("/profile")({
   head: () => ({
@@ -34,7 +38,7 @@ export const Route = createFileRoute("/profile")({
 
 function ProfilePage() {
   const { ready, state, coinBalance, level, updateProfileSettings,
-        deviceToken, linkDevice, logout } = useBuddyStore();
+        deviceToken, linkDevice, logout, saveQuietHours, saveSoundMuted } = useBuddyStore();
   const navigate = useNavigate();
   const [tokenInput, setTokenInput] = useState("");
   const runSync = useServerFn(syncExternalProfile);
@@ -44,6 +48,33 @@ function ProfilePage() {
   const [cfHandle, setCfHandle] = useState("");
   const [ghHandle, setGhHandle] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const [soundOn, setSoundOn] = useState(true);
+  const [quietOn, setQuietOn] = useState(false);
+  const [quietStart, setQuietStart] = useState(23);
+  const [quietEnd, setQuietEnd] = useState(7);
+  const [quietTz, setQuietTz] = useState("");
+  const [zones, setZones] = useState<string[]>([]);
+  const [savingQuiet, setSavingQuiet] = useState(false);
+
+  useEffect(() => {
+    if (!ready) return;
+    const supported = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
+    setZones(supported ? supported("timeZone") : []);
+  }, [ready]);
+
+  useEffect(() => {
+    if (ready) setSoundOn(!state.soundMuted);
+  }, [ready, state.soundMuted]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const on = state.quietStart !== state.quietEnd;
+    setQuietOn(on);
+    setQuietStart(on ? state.quietStart : 23);
+    setQuietEnd(on ? state.quietEnd : 7);
+    setQuietTz(state.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  }, [ready, state.quietStart, state.quietEnd, state.timezone]);
 
   useEffect(() => {
     if (!ready) return;
@@ -60,6 +91,34 @@ function ProfilePage() {
   const cf = state.profileData?.codeforces ?? null;
   const gh = state.profileData?.github ?? null;
   const metrics = state.profileData?.metrics ?? null;
+
+  const savedQuietOn = state.quietStart !== state.quietEnd;
+  const quietDirty =
+    quietOn !== savedQuietOn ||
+    quietTz.trim() !== state.timezone ||
+    (quietOn && (quietStart !== state.quietStart || quietEnd !== state.quietEnd));
+  const asleepNow = isValidTimezone(state.timezone) ? isQuietNow(state.timezone, state.quietStart, state.quietEnd) : null;
+
+  const handleSaveQuiet = async () => {
+    const tz = quietTz.trim();
+    if (!isValidTimezone(tz)) {
+      toast.error("That timezone isn't recognised. Pick one from the list, like Europe/London.");
+      return;
+    }
+    if (quietOn && quietStart === quietEnd) {
+      toast.error("Start and end hours must be different. Turn quiet hours off instead.");
+      return;
+    }
+    setSavingQuiet(true);
+    try {
+      await saveQuietHours({ start: quietOn ? quietStart : 0, end: quietOn ? quietEnd : 0, timezone: tz });
+      toast.success(quietOn ? "Quiet hours saved." : "Quiet hours turned off.");
+    } catch {
+      toast.error("Could not save quiet hours. Try again.");
+    } finally {
+      setSavingQuiet(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,55 +179,55 @@ function ProfilePage() {
       <main className="mx-auto max-w-6xl space-y-10 px-4 py-8 sm:px-6">
         {/* Identity + Editable Account Settings */}
         <section className="grid gap-6 lg:grid-cols-[340px_1fr]">
-          <div className="flex flex-col justify-between rounded-2xl border border-border bg-card p-6">
-            <div className="space-y-4">
-              <div className="flex items-center gap-4">
-                {gh?.avatarUrl ? (
-                  <img
-                    src={gh.avatarUrl}
-                    alt={gh.username}
-                    className="size-16 rounded-2xl border border-border object-cover"
-                  />
-                ) : (
-                  <div className="flex size-16 items-center justify-center rounded-2xl bg-secondary text-foreground">
-                    <User className="size-7" />
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <h1 className="truncate text-xl font-semibold">{state.userName || "Coder"}</h1>
-                  {gh?.username && (
-                    <a
-                      href={gh.profileUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
-                    >
-                      @{gh.username}
-                      <ExternalLink className="size-3" />
-                    </a>
-                  )}
-                </div>
-              </div>
+          <div className="flex flex-col self-start rounded-2xl border border-border bg-card p-4">
+  <div className="space-y-3">
+    <div className="flex items-center gap-3">
+      {gh?.avatarUrl ? (
+        <img
+          src={gh.avatarUrl}
+          alt={gh.username}
+          className="size-12 rounded-xl border border-border object-cover"
+        />
+      ) : (
+        <div className="flex size-12 items-center justify-center rounded-xl bg-secondary text-foreground">
+          <User className="size-6" />
+        </div>
+      )}
+      <div className="min-w-0">
+        <h1 className="truncate text-lg font-semibold">{state.userName || "Coder"}</h1>
+        {gh?.username && (
+          <a
+            href={gh.profileUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
+          >
+            @{gh.username}
+            <ExternalLink className="size-3" />
+          </a>
+        )}
+      </div>
+    </div>
 
-              <div>
-                <h2 className="font-mono text-[11px] tracking-wider text-muted-foreground uppercase">About Me</h2>
-                <p className="mt-1.5 text-sm leading-relaxed text-foreground/90">
-                  {gh?.bio || "No GitHub bio set on this account yet."}
-                </p>
-              </div>
-            </div>
+    <div>
+      <h2 className="font-mono text-[11px] tracking-wider text-muted-foreground uppercase">About Me</h2>
+      <p className="mt-1 line-clamp-3 text-sm leading-relaxed text-foreground/90">
+        {gh?.bio || "No GitHub bio set on this account yet."}
+      </p>
+    </div>
+  </div>
 
-            <div className="mt-6 grid grid-cols-2 gap-3 border-t border-border/70 pt-4 font-mono text-xs">
-              <div>
-                <div className="text-muted-foreground">Public Repos</div>
-                <div className="mt-0.5 text-base font-semibold text-foreground">{gh?.publicRepos ?? "—"}</div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">Followers</div>
-                <div className="mt-0.5 text-base font-semibold text-foreground">{gh?.followers ?? "—"}</div>
-              </div>
-            </div>
-          </div>
+  <div className="mt-4 grid grid-cols-2 gap-3 border-t border-border/70 pt-3 font-mono text-xs">
+    <div>
+      <div className="text-muted-foreground">Public Repos</div>
+      <div className="mt-0.5 text-base font-semibold text-foreground">{gh?.publicRepos ?? "—"}</div>
+    </div>
+    <div>
+      <div className="text-muted-foreground">Followers</div>
+      <div className="mt-0.5 text-base font-semibold text-foreground">{gh?.followers ?? "—"}</div>
+    </div>
+  </div>
+</div>
 
           <form onSubmit={handleSave} className="space-y-5 rounded-2xl border border-border bg-card p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -250,6 +309,108 @@ function ProfilePage() {
               {deviceToken && (
                 <p className="break-all font-mono text-[10px] text-muted-foreground">linked: {deviceToken}</p>
               )}
+            </div>
+
+            <div className="space-y-4 rounded-xl border border-border/70 bg-background/70 p-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <Label htmlFor="sound-toggle" className="flex items-center gap-1.5">
+                    {soundOn ? <Volume2 className="size-3.5" /> : <VolumeX className="size-3.5" />}
+                    Chirps
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    Mutes the sounds on this website and your robot's buzzer. The robot also has its own mute (triple-tap the pad), and either one keeps it quiet.
+                  </p>
+                </div>
+                <Switch
+                  id="sound-toggle"
+                  checked={soundOn}
+                  onCheckedChange={(on) => {
+                    setSoundOn(on);
+                    void saveSoundMuted(!on);
+                    if (on) playPokeChirp();
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-4 rounded-xl border border-border/70 bg-background/70 p-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <Label htmlFor="quiet-toggle" className="flex items-center gap-1.5">
+                    <Moon className="size-3.5" />
+                    Quiet hours
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    While quiet, your robot sleeps: the screen dims and it ignores pets and celebrations from the website. Touch the pad to wake it for a minute. Changes reach the robot within a few seconds.
+                  </p>
+                </div>
+                <Switch id="quiet-toggle" checked={quietOn} onCheckedChange={setQuietOn} />
+              </div>
+
+              {quietOn && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quiet-start">Sleep from</Label>
+                    <Select value={String(quietStart)} onValueChange={(v) => setQuietStart(Number(v))}>
+                      <SelectTrigger id="quiet-start"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {HOURS.map((h) => <SelectItem key={h} value={String(h)}>{formatHour(h)}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quiet-end">Wake at</Label>
+                    <Select value={String(quietEnd)} onValueChange={(v) => setQuietEnd(Number(v))}>
+                      <SelectTrigger id="quiet-end"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {HOURS.map((h) => <SelectItem key={h} value={String(h)}>{formatHour(h)}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="quiet-tz">Timezone</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="quiet-tz"
+                    list="timezone-list"
+                    value={quietTz}
+                    onChange={(e) => setQuietTz(e.target.value)}
+                    placeholder="e.g. Europe/London"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setQuietTz(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")}
+                  >
+                    Use mine
+                  </Button>
+                </div>
+                <datalist id="timezone-list">
+                  {zones.map((z) => <option key={z} value={z} />)}
+                </datalist>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xs text-muted-foreground">
+                  {!savedQuietOn
+                    ? "Quiet hours are off: your robot never sleeps."
+                    : asleepNow === null
+                      ? ""
+                      : asleepNow
+                        ? "Right now your robot is asleep (saved hours)."
+                        : "Right now your robot is awake (saved hours)."}
+                </p>
+                <Button type="button" onClick={handleSaveQuiet} disabled={savingQuiet || !quietDirty}>
+                  {savingQuiet ? <Loader2 className="mr-2 size-4 animate-spin" /> : null}
+                  Save quiet hours
+                </Button>
+              </div>
             </div>
 
             {metrics && (

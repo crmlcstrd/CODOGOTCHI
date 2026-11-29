@@ -120,6 +120,7 @@ static void soundTask(void*) {
 }
 
 static void playSound(Snd s, bool force = false) {
+  if (pet.remoteMute) return;            // muted from the website: silences everything (the pad's own mute still works too)
   if (muted && !force) return;
   uint8_t id = s;
   xQueueSend(sndQ, &id, 0);
@@ -455,6 +456,8 @@ static bool fetchState() {
   if (e != pet.eyes || m != pet.mouth) pet.cosmeticChanged = true;
   pet.eyes = e; pet.mouth = m;
   pet.sleepNow = doc["sleep"] | false;
+  pet.remoteMute = doc["mute"] | false;
+  prefs.putBool("rmute", pet.remoteMute);              // remembered so a muted robot also stays quiet at boot
 
   prefs.putUChar("mood", pet.mood); prefs.putUChar("health", pet.health);
   prefs.putUChar("level", pet.level);
@@ -665,6 +668,7 @@ void setup() {
   pet.mouth = prefs.getUChar("mouth", 0);
   pet.celebrateSeq = prefs.getUInt("seq", 0);
   muted = prefs.getBool("mute", false);
+  pet.remoteMute = prefs.getBool("rmute", false);
 
   touchCalibrate();
   if (!prefs.getString("ssid", "").length() || setupWindowHeld()) runSetupPortal();

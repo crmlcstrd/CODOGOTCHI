@@ -13,6 +13,7 @@ struct PetState {
   volatile bool     cosmeticChanged = false;
   volatile uint32_t celebrateSeq = 0;
   volatile bool     sleepNow = false;
+  volatile bool     remoteMute = false;   // website "Chirps" switch (account-level): silences the buzzer
   volatile bool     syncRequested = false;
   volatile bool     celebratePending = false;
   volatile uint32_t petSeq = 0;          // website "Pet" counter (not persisted: first fetch after boot just sets the baseline)

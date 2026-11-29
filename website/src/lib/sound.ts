@@ -5,6 +5,28 @@ interface Note {
   ms: number;
 }
 
+const SOUND_KEY = "codo_sound";
+let soundOn: boolean | null = null;
+
+/** Website chirps on/off (saved in this browser; the robot has its own mute: triple-tap the pad). */
+export function getSoundEnabled(): boolean {
+  if (soundOn !== null) return soundOn;
+  if (typeof window === "undefined") return true;
+  try {
+    soundOn = window.localStorage.getItem(SOUND_KEY) !== "off";
+  } catch {
+    soundOn = true;
+  }
+  return soundOn;
+}
+
+export function setSoundEnabled(on: boolean): void {
+  soundOn = on;
+  try {
+    window.localStorage.setItem(SOUND_KEY, on ? "on" : "off");
+  } catch { /* storage unavailable */ }
+}
+
 let audioCtx: AudioContext | null = null;
 
 function getCtx(): AudioContext | null {
@@ -21,6 +43,7 @@ function getCtx(): AudioContext | null {
 }
 
 function playPattern(notes: readonly Note[], gainPeak = 0.06): void {
+  if (!getSoundEnabled()) return;
   const ctx = getCtx();
   if (!ctx) return;
   let cursor = ctx.currentTime;

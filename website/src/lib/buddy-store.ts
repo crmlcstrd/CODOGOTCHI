@@ -7,6 +7,7 @@ import { syncExternalProfile, type SyncedProfileData } from "./integrations.func
 import type { BuddyMetrics } from "./scoring";
 import { moodLabelFromLevel } from "./scoring";
 import { api, clearToken, getToken, setToken } from "./api";
+import { getSoundEnabled, setSoundEnabled } from "./sound";
 
 export const STORAGE_KEY = "codogotchi_state_v2"; // legacy: read-only fallback for handles + analytics
 const ANALYTICS_KEY = "codogotchi_analytics_v1";
@@ -22,6 +23,10 @@ export interface BuddyState {
   equippedEyesId: string | null;
   equippedMouthId: string | null;
   spentCoins: number;
+  timezone: string;
+  quietStart: number; // 0-23; quiet hours are off when quietStart === quietEnd
+  quietEnd: number;
+  soundMuted: boolean; // account-level mute: website chirps + the robot's buzzer
   baseline: SyncedProfileData["baseline"] | null;
   profileData: SyncedProfileData | null;
 }
@@ -34,7 +39,8 @@ const ZERO_METRICS: BuddyMetrics = {
 
 const DEFAULT_STATE: BuddyState = {
   onboarded: false, userName: "", buddyName: "", codeforcesHandle: "", githubHandle: "",
-  ownedIds: [], equippedEyesId: null, equippedMouthId: null, spentCoins: 0, baseline: null, profileData: null,
+  ownedIds: [], equippedEyesId: null, equippedMouthId: null, spentCoins: 0, timezone: "", quietStart: 23, quietEnd: 7, soundMuted: false,
+  baseline: null, profileData: null,
 };
 
 interface ServerMetrics {
@@ -45,7 +51,8 @@ interface ServerMetrics {
   todayWeightedScore: number; newSolvesCount: number; newGithubPushesCount: number; spentCoins: number;
 }
 interface MeResponse {
-  user: { user_name: string; buddy_name: string; cf_handle: string; gh_handle: string; timezone: string };
+  user: { user_name: string; buddy_name: string; cf_handle: string; gh_handle: string; timezone: string;
+          quiet_start?: number; quiet_end?: number; sound_muted?: boolean };
   metrics: ServerMetrics;
   owned: number[];
   dbReady?: { celebrateSeq: boolean; petSeq: boolean };
@@ -108,6 +115,7 @@ export function useBuddyStore() {
   const [deviceToken, setDeviceToken] = useState<string | null>(null);
   const runAnalytics = useServerFn(syncExternalProfile);
   const inflight = useRef<string | null>(null);
+  const muteSaveInFlight = useRef(false);                   // while a mute change is being saved, ignore the server's older value
   const sessionRef = useRef(0); // bumped on logout/login so late responses from an old session are dropped
   const [celebrateTick, setCelebrateTick] = useState(0);
   const lastSeenRef = useRef<{ seq: number; solves: number; pushes: number; level: number } | null>(null);
@@ -162,6 +170,7 @@ export function useBuddyStore() {
       toast.error("Supabase is missing pet_seq/celebrate_seq. Run backend/migrations/001_pet_seq.sql in the SQL editor, then reload.", { duration: 15000 });
     }
 
+    if (me.user.sound_muted !== undefined && !muteSaveInFlight.current) setSoundEnabled(!me.user.sound_muted);
     setState((prev) => ({
       ...prev,
       onboarded: true,
@@ -170,6 +179,9 @@ export function useBuddyStore() {
       ownedIds: me.owned.map(idOf).filter((x): x is string => !!x),
       equippedEyesId: idOf(me.metrics.eyes), equippedMouthId: idOf(me.metrics.mouth),
       spentCoins: me.metrics.spentCoins,
+      timezone: me.user.timezone ?? "",
+      quietStart: me.user.quiet_start ?? 23, quietEnd: me.user.quiet_end ?? 7,
+      soundMuted: muteSaveInFlight.current ? prev.soundMuted : (me.user.sound_muted ?? !getSoundEnabled()),
       profileData: {
         ...(prev.profileData ?? emptyProfile()),
         syncedAt: prev.profileData?.syncedAt ?? new Date(0).toISOString(),
@@ -299,6 +311,31 @@ export function useBuddyStore() {
     } catch (e) { toast.error((e as Error).message); }
   }, [refresh, state.equippedEyesId, state.equippedMouthId]);
 
+  // Quiet hours + timezone live on the account; the robot picks them up on its next poll.
+  const saveQuietHours = useCallback(async (p: { start: number; end: number; timezone: string }) => {
+    if (!getToken()) { toast.error("Link your robot's device token on Profile first."); throw new Error("no token"); }
+    await api("/api/me", { method: "PATCH", body: JSON.stringify({ quiet_start: p.start, quiet_end: p.end, timezone: p.timezone }) });
+    await refresh();
+  }, [refresh]);
+
+  // Chirps switch: mutes the website sounds right away and tells the backend, so the robot's buzzer follows.
+  const saveSoundMuted = useCallback(async (muted: boolean) => {
+    setSoundEnabled(!muted);
+    setState((prev) => ({ ...prev, soundMuted: muted }));
+    if (!getToken()) return;
+    muteSaveInFlight.current = true;
+    try {
+      await api("/api/me", { method: "PATCH", body: JSON.stringify({ sound_muted: muted }) });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "";
+      toast.error(msg.includes("one-time update")
+        ? "The website is muted, but your robot needs a database update first (run 002_sound_muted.sql)."
+        : "Could not send the mute setting to your robot.");
+    } finally {
+      muteSaveInFlight.current = false;
+    }
+  }, []);
+
   // Pet / Celebrate buttons under the OLED preview -> the physical robot.
   // The robot polls /api/device/state every ~2 s and reacts when pet_seq / celebrate_seq go up.
   const petBuddy = useCallback(async (): Promise<void> => {
@@ -357,6 +394,6 @@ export function useBuddyStore() {
   return {
     ready, state, earnedCoins, coinBalance, level, health, mood, deviceToken,
     completeOnboarding, updateProfileSettings, setProfileData, buyAccessory, toggleEquip,
-    syncNow, linkDevice, login, logout, refresh, petBuddy, celebrateBuddy, celebrateTick,
+    syncNow, linkDevice, login, logout, saveQuietHours, saveSoundMuted, refresh, petBuddy, celebrateBuddy, celebrateTick,
   };
 }
