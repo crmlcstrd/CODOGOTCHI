@@ -303,7 +303,7 @@ function ProfilePage() {
               </p>
               <div className="flex gap-2">
                 <Input id="device-token" value={tokenInput} onChange={(e) => setTokenInput(e.target.value)}
-                       placeholder={deviceToken ? "•••• linked ••••" : "paste device token"} />
+                       placeholder={deviceToken ? "•••" : "paste device token"} />
                 <Button type="button" variant="outline" onClick={async () => {
                   try { await linkDevice(tokenInput); toast.success("Robot linked."); setTokenInput(""); }
                   catch { toast.error("Token not recognised."); }
