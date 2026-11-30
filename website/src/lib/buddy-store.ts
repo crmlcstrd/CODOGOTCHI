@@ -160,8 +160,8 @@ export function useBuddyStore() {
     const prev = lastSeenRef.current;
     lastSeenRef.current = cur;
     if (prev) {
-      if (cur.solves > prev.solves) { setCelebrateTick(t => t + 1); toast.success("Codeforces solve detected — your buddy is celebrating!"); }
-      else if (cur.pushes > prev.pushes) { setCelebrateTick(t => t + 1); toast.success("GitHub push detected — +15 codocoins!"); }
+      if (cur.solves > prev.solves) { setCelebrateTick(t => t + 1); toast.success("Codeforces solve detected, good job!!"); }
+      else if (cur.pushes > prev.pushes) { setCelebrateTick(t => t + 1); toast.success("GitHub push detected, good job!"); }
       else if (cur.seq > prev.seq) { setCelebrateTick(t => t + 1); }
       if (cur.level > prev.level) toast.success(`Level up! Now level ${cur.level}.`);
     }
