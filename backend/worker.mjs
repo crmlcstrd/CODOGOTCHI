@@ -71,7 +71,7 @@ async function metricsFor(u) {
 }
 
 // ---- ledger writers (no daily cap; dedup is the anti-replay guard) ----
-// One shared key for webhook + events poll so the same push can never pay twice:
+// One shared key for webhook + commits poll so the same push can never pay twice:
 const pushKey = (repo, ref, head) => `push-${repo || "?"}-${ref || "?"}-${head}`;
 async function recordPush(u, k, ts, repo) {
   const { data: ins } = await db.from("pushes").upsert(
@@ -104,30 +104,51 @@ async function pollCF(u) {
 }
 let ghBackoff = 0;
 let ghLast = { status: 0, ok: false, at: 0, msg: "" };
+// GitHub's Events API is best-effort and routinely drops/delays PushEvents (verified live: it
+// missed real pushes by 2+ days while the Commits API showed them instantly). So we poll the
+// strongly-consistent Commits API instead: scan each paired user's recently-pushed repos and
+// credit each commit to the buddy whose gh_handle matches the commit's author login.
+// The webhook below remains the instant, all-branches, any-repo path.
 async function pollGH(u, env) {
   const headers = { "User-Agent": "Codogotchi/1.0", Accept: "application/vnd.github+json" };
   if (env.GH_TOKEN) headers.Authorization = `Bearer ${env.GH_TOKEN}`;
-  let r;
-  try {
-    r = await fetch(`https://api.github.com/users/${encodeURIComponent(u.gh_handle)}/events/public?per_page=100`, { headers });
-  } catch (e) {
-    ghLast = { status: 0, ok: false, at: Date.now(), msg: String(e?.message || e) };
-    console.error("pollGH network error:", ghLast.msg); return;
+  const gh = async (url) => {
+    let r;
+    try { r = await fetch(url, { headers }); }
+    catch (e) { ghLast = { status: 0, ok: false, at: Date.now(), msg: String(e?.message || e) }; throw e; }
+    ghLast = { status: r.status, ok: r.ok, at: Date.now(), msg: r.ok ? "" : "HTTP " + r.status };
+    if (!r.ok) {
+      console.error(`pollGH: HTTP ${r.status} for ${url}` + (env.GH_TOKEN ? "" : " — set GH_TOKEN; unauthenticated = 60/hr on a shared Cloudflare IP"));
+      if (r.status === 403 || r.status === 429) ghBackoff = Date.now() + 300000;
+    }
+    return r;
+  };
+  const rr = await gh(`https://api.github.com/users/${encodeURIComponent(u.gh_handle)}/repos?sort=pushed&direction=desc&per_page=15`);
+  if (!rr.ok) return;
+  const repos = (await rr.json()).filter(r => r.pushed_at && Date.now() - Date.parse(r.pushed_at) < 3 * 3600e3).slice(0, 6);
+  if (!repos.length) return;
+  const { data: users } = await db.from("users").select("id,gh_handle").neq("gh_handle", "");
+  const byLogin = new Map((users || []).map(x => [String(x.gh_handle).toLowerCase(), x]));
+  const since = new Date(Date.now() - 3 * 3600e3).toISOString();
+  const rowsByUser = new Map();
+  for (const repo of repos) {
+    const cr = await gh(`https://api.github.com/repos/${repo.full_name}/commits?per_page=30&since=${since}`);
+    if (!cr.ok) continue;
+    for (const cm of await cr.json()) {
+      const login = String(cm.author?.login || "").toLowerCase();
+      const owner = byLogin.get(login);
+      if (!owner) continue;                       // commit author isn't a paired buddy -> no credit
+      const key = pushKey(repo.full_name, `refs/heads/${repo.default_branch}`, cm.sha);
+      const row = { user_id: owner.id, dedup_key: key, pushed_at: new Date(Date.parse(cm.commit.author.date)).toISOString(),
+        repo: repo.full_name, counted: true, coins: 15, xp: 20 };
+      if (!rowsByUser.has(owner.id)) rowsByUser.set(owner.id, []);
+      rowsByUser.get(owner.id).push(row);
+    }
   }
-  ghLast = { status: r.status, ok: r.ok, at: Date.now(), msg: r.ok ? "" : "HTTP " + r.status };
-  if (!r.ok) {
-    console.error(`pollGH: HTTP ${r.status} for ${u.gh_handle}` + (env.GH_TOKEN ? "" : " — no GH_TOKEN set; unauthenticated calls share a Cloudflare IP quota (60/hr) that is often exhausted. Set GH_TOKEN or use the webhook."));
-    if (r.status === 403 || r.status === 429) ghBackoff = Date.now() + 300000; // stop hammering a rate limit for 5 min
-    return;
+  for (const [uid, rows] of rowsByUser) {
+    const { data: ins } = await db.from("pushes").upsert(rows, { onConflict: "user_id,dedup_key", ignoreDuplicates: true }).select("id");
+    if (ins?.length) await bump(uid, ins.length);
   }
-  const rows = (await r.json()).filter(ev => ev.type === "PushEvent").map(ev => ({
-    user_id: u.id,
-    dedup_key: ev.payload?.head ? pushKey(ev.repo?.name, ev.payload?.ref, ev.payload.head) : `ev-${ev.id}`,
-    pushed_at: new Date(Date.parse(ev.created_at)).toISOString(),
-    repo: ev.repo?.name, counted: true, coins: 15, xp: 20 }));
-  if (!rows.length) return;
-  const { data: ins } = await db.from("pushes").upsert(rows, { onConflict: "user_id,dedup_key", ignoreDuplicates: true }).select("id");
-  if (ins?.length) await bump(u.id, ins.length);
 }
 async function activeUsers() {
   const { data } = await db.from("devices").select("user_id").gt("last_seen_at", new Date(Date.now() - 864e5).toISOString());
