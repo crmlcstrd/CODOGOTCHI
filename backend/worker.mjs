@@ -46,7 +46,7 @@ async function metricsFor(u) {
   const s = S || [], p = P || [];
   const earned = s.reduce((a, x) => a + x.coins, 0) + p.reduce((a, x) => a + x.coins, 0);
   const gain = difficultyGain(s);
-  const totalXp = Math.round(s.reduce((a, x) => a + +x.xp, 0) + p.reduce((a, x) => a + x.xp, 0) + Math.round(gain / 15));
+  const totalXp = Math.round(s.reduce((a, x) => a + +x.xp, 0) + p.reduce((a, x) => a + +x.xp, 0) + Math.round(gain / 15));
   const { level, levelProgress } = levelFromXp(totalXp);
   const tS = s.filter(x => x.counted && dayKey(Date.parse(x.solved_at), tz) === today);
   const tP = p.filter(x => x.counted && dayKey(Date.parse(x.pushed_at), tz) === today).length;
@@ -102,11 +102,24 @@ async function pollCF(u) {
   const { data: ins } = await db.from("solves").upsert(rows, { onConflict: "user_id,problem_key", ignoreDuplicates: true }).select("counted");
   const n = (ins || []).filter(x => x.counted).length; if (n) await bump(u.id, n);
 }
+let ghBackoff = 0;
+let ghLast = { status: 0, ok: false, at: 0, msg: "" };
 async function pollGH(u, env) {
   const headers = { "User-Agent": "Codogotchi/1.0", Accept: "application/vnd.github+json" };
   if (env.GH_TOKEN) headers.Authorization = `Bearer ${env.GH_TOKEN}`;
-  const r = await fetch(`https://api.github.com/users/${encodeURIComponent(u.gh_handle)}/events/public?per_page=100`, { headers });
-  if (!r.ok) return;
+  let r;
+  try {
+    r = await fetch(`https://api.github.com/users/${encodeURIComponent(u.gh_handle)}/events/public?per_page=100`, { headers });
+  } catch (e) {
+    ghLast = { status: 0, ok: false, at: Date.now(), msg: String(e?.message || e) };
+    console.error("pollGH network error:", ghLast.msg); return;
+  }
+  ghLast = { status: r.status, ok: r.ok, at: Date.now(), msg: r.ok ? "" : "HTTP " + r.status };
+  if (!r.ok) {
+    console.error(`pollGH: HTTP ${r.status} for ${u.gh_handle}` + (env.GH_TOKEN ? "" : " — no GH_TOKEN set; unauthenticated calls share a Cloudflare IP quota (60/hr) that is often exhausted. Set GH_TOKEN or use the webhook."));
+    if (r.status === 403 || r.status === 429) ghBackoff = Date.now() + 300000; // stop hammering a rate limit for 5 min
+    return;
+  }
   const rows = (await r.json()).filter(ev => ev.type === "PushEvent").map(ev => ({
     user_id: u.id,
     dedup_key: ev.payload?.head ? pushKey(ev.repo?.name, ev.payload?.ref, ev.payload.head) : `ev-${ev.id}`,
@@ -124,13 +137,13 @@ async function activeUsers() {
 let cfBackoff = 0;
 async function tick(env) {
   for (const u of await activeUsers()) {
-    try {
-      if (u.cf_handle && Date.now() >= cfBackoff) {
+    if (u.cf_handle && Date.now() >= cfBackoff) {
+      try {
         const { data: st } = await db.from("buddy_state").select("baseline_done").eq("user_id", u.id).single();
         if (!st?.baseline_done) await backfillCF(u); else await pollCF(u);
-      }
-      if (u.gh_handle) await pollGH(u, env);
-    } catch (e) { if (e.message === "cf-limit") cfBackoff = Date.now() + 120000; }
+      } catch (e) { if (e.message === "cf-limit") cfBackoff = Date.now() + 120000; else console.error("tick CF:", String(e?.message || e)); }
+    }
+    await runGH(u, env);   // independent of CF — a Codeforces failure can never block GitHub
     await sleep(2000); // CF budget ~1 req / 2 s
   }
 }
@@ -139,20 +152,26 @@ async function tick(env) {
 const lastReact = new Map();   // per user+kind throttle for website pet/celebrate (best effort, per isolate)
 const lastSync = new Map();
 const lastGh = new Map();
+// One shared GitHub gate for BOTH cron and inline sync so they never double-spend the API quota.
+const ghInterval = env => (env.GH_TOKEN ? 15000 : 65000); // with token: 15 s; without: stay under 60/hr
+async function runGH(u, env) {
+  if (!u.gh_handle) return;
+  if (Date.now() < ghBackoff) return;
+  if (Date.now() - (lastGh.get(u.id) || 0) < ghInterval(env)) return;
+  lastGh.set(u.id, Date.now());
+  try { await pollGH(u, env); } catch (e) { console.error("pollGH threw:", String(e?.message || e)); }
+}
 async function syncUser(u, env) {
   const t = lastSync.get(u.id) || 0;
   if (Date.now() - t < 10000) return;
   lastSync.set(u.id, Date.now());
-  try {
-    if (u.cf_handle && Date.now() >= cfBackoff) {
+  if (u.cf_handle && Date.now() >= cfBackoff) {
+    try {
       const { data: st } = await db.from("buddy_state").select("baseline_done").eq("user_id", u.id).single();
       if (st?.baseline_done) await pollCF(u);   // heavy 1500-backfill stays with cron/pairing
-    }
-    if (u.gh_handle && Date.now() - (lastGh.get(u.id) || 0) > 60000) {
-      lastGh.set(u.id, Date.now());
-      await pollGH(u, env);
-    }
-  } catch (e) { if (e.message === "cf-limit") cfBackoff = Date.now() + 120000; }
+    } catch (e) { if (e.message === "cf-limit") cfBackoff = Date.now() + 120000; else console.error("sync CF:", String(e?.message || e)); }
+  }
+  await runGH(u, env);   // independent of CF — a Codeforces failure can never block GitHub
 }
 
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Authorization,Content-Type,x-dev-secret", "Access-Control-Allow-Methods": "GET,POST,PATCH,OPTIONS" };
@@ -175,7 +194,7 @@ export default {
     try {
       if (pathname === "/api/device/state") {
         const u = await auth(); if (!u) return json({ error: "unauthorized" }, 401);
-        ctx.waitUntil(syncUser(u, env)); // ingest in the background (throttled 25 s) so polls answer fast
+        ctx.waitUntil(syncUser(u, env)); // ingest in the background (throttled) so polls answer fast
         const m = await metricsFor(u);
         const body = JSON.stringify({ v: 1, mood: m.mood, health: m.health, level: m.level, eyes: m.eyes, mouth: m.mouth, celebrate_seq: m.celebrateSeq, pet_seq: m.petSeq, sleep: m.sleep, mute: u.sound_muted === true });
         const tag = '"' + sha(body).slice(0, 16) + '"';
@@ -316,12 +335,16 @@ export default {
           project: env.SUPABASE_URL,
           keyKind,
           usersTable: t.error ? t.error.message : "ok",
-          catalogRows: c.error ? c.error.message : (c.data || []).length
+          catalogRows: c.error ? c.error.message : (c.data || []).length,
+          ghToken: env.GH_TOKEN ? "present" : "ABSENT — set GH_TOKEN for reliable polling (unauthenticated = 60/hr on a shared CF IP)",
+          ghLastStatus: ghLast.status || "no attempt yet",
+          ghLastError: ghLast.msg || "",
+          ghBackoffUntil: ghBackoff ? new Date(ghBackoff).toISOString() : null
         });
       }
       if (pathname === "/api/sync" && req.method === "POST") {
         const u = await auth(); if (!u) return json({ error: "unauthorized" }, 401);
-        lastSync.delete(u.id);            // force ingest now for this user
+        lastSync.delete(u.id); lastGh.delete(u.id); ghBackoff = 0;   // force a fresh CF + GH ingest now
         await syncUser(u, env);
         return json({ metrics: await metricsFor(u) });
       }

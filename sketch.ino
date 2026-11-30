@@ -524,17 +524,30 @@ static void runSetupPortal() {
 }
 
 static bool setupWindowHeld() {
+  // TTP223 auto-calibrates at power-on; its OUT can sit HIGH for ~0.5-1 s.
+  // Let it settle, and only count a "hold" after we've seen the pad RELEASED,
+  // so a pad that is HIGH at boot can never force us into setup mode.
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(14, 28);
+  display.print("hold pad = setup");
+  display.display();
+  delay(700);                       // let the touch module finish calibrating
+
   uint32_t t0 = millis(), heldSince = 0;
-  while (millis() - t0 < 5000) {   // 5 s window: start touching the pad once the text appears, hold ~1.5 s
+  bool armed = false;               // true once the pad has been seen released
+  while (millis() - t0 < 5000) {
     display.clearDisplay();
-    display.setTextSize(1);
     display.setCursor(14, 28);
     display.print("hold pad = setup");
     display.display();
     bool any = false;
     for (uint8_t i = 0; i < NSEG; i++) if (segTouched(segs[i])) any = true;
-    if (any) { if (!heldSince) heldSince = millis(); if (millis() - heldSince > 1200) return true; }
-    else heldSince = 0;
+    if (!any) { armed = true; heldSince = 0; }        // released -> a later press is deliberate
+    else if (armed) {
+      if (!heldSince) heldSince = millis();
+      if (millis() - heldSince > 1200) return true;   // genuine 1.2 s hold
+    }
     delay(20);
   }
   return false;
